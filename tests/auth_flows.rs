@@ -1,9 +1,7 @@
 //! Demo sunucuya karşı uçtan uca testler.
 
-#[path = "../examples/demo_server.rs"]
-mod demo;
-
 use rest_helper::core::*;
+use rest_helper::demo;
 
 fn server() -> String {
     demo::spawn("127.0.0.1:0")

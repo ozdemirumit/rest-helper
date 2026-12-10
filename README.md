@@ -2,7 +2,19 @@
 
 Rust ile yazılmış, masaüstünde çalışan bir REST API test aracı. Arayüz [egui/eframe](https://github.com/emilk/egui), HTTP istemcisi [reqwest](https://github.com/seanmonstar/reqwest).
 
-![Giriş yapıp token ile istek](docs/giris-token.png)
+![Başlarken](docs/baslarken.png)
+
+## Kolay kullanım
+
+![cURL içe aktarma](docs/curl-ice-aktar.png)
+
+- **Yapıştır ve gönder:** adres kutusuna adresi yazıp Enter'a basın. Tarayıcıdan "Copy as cURL" ile kopyaladığınız bir komutu da doğrudan adres kutusuna yapıştırabilirsiniz; yöntem, başlıklar, gövde ve kimlik bilgileri otomatik dolar.
+- **Adresteki parametreler** (`?sayfa=2&ara=x`) otomatik olarak Parametreler sekmesine taşınır.
+- **Dahili demo sunucu:** üstteki "Demo sunucuyu başlat" düğmesi, ayrı bir program çalıştırmadan denemeler için test sunucusu açar.
+- **Anlaşılır hatalar:** "bağlantı reddedildi", "sertifika doğrulanamadı" gibi hatalarda ne yapmanız gerektiği yazılır; her durum kodunun (401, 403, 415…) Türkçe açıklaması gösterilir.
+- **Tanımsız `{{değişken}}` uyarısı** ve tek tıkla ekleme.
+- **Kayıtlı istekler:** arama, Ctrl+S ile güncelleme, farklı kaydet, kopyasını oluşturma (sağ tık), kaydedilmemiş değişiklik işareti.
+- **Kısayollar:** Enter / Ctrl+Enter gönder, Ctrl+S kaydet, Ctrl+N yeni, Ctrl+L adres kutusu, Ctrl+Shift+V cURL yapıştır, F1 yardım, Ctrl +/- yazı boyutu.
 
 ## Neler yapabilir
 
@@ -34,7 +46,7 @@ Hazır derlenmiş dosyalar: GitHub'da **Actions → CI → son çalışma → Ar
 
 ## Demo sunucu ile deneme
 
-Kimlik doğrulama özelliklerini denemek için küçük bir yerel sunucu var:
+Kimlik doğrulama özelliklerini denemek için küçük bir yerel sunucu var. Uygulamadaki **Demo sunucuyu başlat** düğmesiyle açılır; ayrı bir süreç olarak da çalıştırılabilir:
 
 ```bash
 cargo run --example demo_server
@@ -62,4 +74,4 @@ cargo clippy --all-targets
 
 - `src/core.rs`: arayüzden bağımsız HTTP çekirdeği (istek hazırlama, değişkenler, giriş/token, kimlik testi)
 - `src/app.rs`: egui arayüzü
-- `examples/demo_server.rs`: test sunucusu
+- `src/demo.rs`: demo test sunucusu (`examples/demo_server.rs` ayrı süreç olarak çalıştırır)

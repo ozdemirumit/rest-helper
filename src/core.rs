@@ -722,6 +722,20 @@ pub fn execute(
     if spec.url.trim().is_empty() {
         return (Err("URL boş".into()), None);
     }
+    let missing = missing_vars(&spec.url, vars);
+    if !missing.is_empty() {
+        return (
+            Err(format!(
+                "Adreste tanımsız değişken var: {}",
+                missing
+                    .iter()
+                    .map(|m| format!("{{{{{m}}}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None,
+        );
+    }
     let mut spec_owned;
     let mut spec = spec;
     let mut new_token = None;
@@ -1007,6 +1021,377 @@ pub fn decode_jwt(token: &str) -> Option<String> {
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// Kolaylıklar: cURL içe aktarma, URL'deki parametreleri ayırma, açıklamalar
+// ---------------------------------------------------------------------------
+
+/// Kabuk benzeri sözcüklere ayırır: tek/çift tırnak, ters bölü ve satır devamı.
+fn shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => cur.push(ch),
+                        None => return Err("Kapanmamış tek tırnak (')".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(ch @ ('"' | '\\' | '$' | '`')) => cur.push(ch),
+                            Some('\n') => {}
+                            Some(ch) => {
+                                cur.push('\\');
+                                cur.push(ch);
+                            }
+                            None => return Err("Kapanmamış çift tırnak (\")".into()),
+                        },
+                        Some(ch) => cur.push(ch),
+                        None => return Err("Kapanmamış çift tırnak (\")".into()),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('\n') | Some('\r') => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some(ch) => {
+                    in_word = true;
+                    cur.push(ch);
+                }
+                None => {}
+            },
+            // Windows cmd satır devamı: ^
+            '^' if matches!(chars.peek(), Some('\n') | Some('\r')) => {}
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
+/// `?a=1&b=2` kısmını URL'den çıkarıp parametre listesine taşır.
+/// Değişiklik olduysa `true` döner.
+pub fn split_query_into_params(spec: &mut RequestSpec) -> bool {
+    let Some((base, rest)) = spec.url.split_once('?') else {
+        return false;
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let base = base.to_owned();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dec = |t: &str| {
+            urlencoding::decode(&t.replace('+', " "))
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| t.to_owned())
+        };
+        spec.params.push(KeyValue::new(&dec(k), &dec(v)));
+    }
+    spec.url = match fragment {
+        Some(f) => format!("{base}#{f}"),
+        None => base,
+    };
+    true
+}
+
+/// Metin bir curl komutuna benziyor mu?
+pub fn looks_like_curl(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("curl ") || t.starts_with("curl.exe ") || t.starts_with("curl\n")
+}
+
+/// Bir curl komutunu istek yapılandırmasına çevirir.
+pub fn parse_curl(cmd: &str) -> Result<RequestSpec, String> {
+    let words = shell_words(cmd.trim())?;
+    let mut it = words.into_iter();
+    match it.next().as_deref() {
+        Some("curl") | Some("curl.exe") => {}
+        _ => return Err("Komut 'curl' ile başlamalı".into()),
+    }
+    let mut spec = RequestSpec {
+        name: "cURL'den içe aktarıldı".into(),
+        ..RequestSpec::default()
+    };
+    let mut method: Option<Method> = None;
+    let mut data: Vec<String> = Vec::new();
+    let mut get_mode = false;
+    let mut url: Option<String> = None;
+
+    let args: Vec<String> = it.collect();
+    let mut i = 0;
+    let next = |i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("'{flag}' için değer eksik"))
+    };
+    while i < args.len() {
+        let a = args[i].clone();
+        // --header=değer biçimini de destekle
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (a.clone(), None),
+        };
+        let val = |i: &mut usize| -> Result<String, String> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => next(i, &flag),
+            }
+        };
+        match flag.as_str() {
+            "-X" | "--request" => {
+                let m = val(&mut i)?.to_uppercase();
+                method = Method::ALL.iter().copied().find(|x| x.as_str() == m);
+                if method.is_none() {
+                    return Err(format!("Desteklenmeyen yöntem: {m}"));
+                }
+            }
+            "-H" | "--header" => {
+                let h = val(&mut i)?;
+                if let Some((k, v)) = h.split_once(':') {
+                    spec.headers.push(KeyValue::new(k.trim(), v.trim()));
+                }
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--json" => {
+                if flag == "--json" {
+                    spec.headers
+                        .push(KeyValue::new("Content-Type", "application/json"));
+                }
+                data.push(val(&mut i)?);
+            }
+            "--data-urlencode" => {
+                let d = val(&mut i)?;
+                let enc = match d.split_once('=') {
+                    Some((k, v)) => format!("{k}={}", urlencoding::encode(v)),
+                    None => urlencoding::encode(&d).into_owned(),
+                };
+                data.push(enc);
+            }
+            "-u" | "--user" => {
+                let u = val(&mut i)?;
+                let (user, pass) = u.split_once(':').unwrap_or((&u, ""));
+                spec.auth.kind = AuthKind::Basic;
+                spec.auth.username = user.to_owned();
+                spec.auth.password = pass.to_owned();
+            }
+            "-A" | "--user-agent" => {
+                let v = val(&mut i)?;
+                spec.headers.push(KeyValue::new("User-Agent", &v));
+            }
+            "-b" | "--cookie" => {
+                let v = val(&mut i)?;
+                spec.headers.push(KeyValue::new("Cookie", &v));
+            }
+            "-G" | "--get" => get_mode = true,
+            "-I" | "--head" => method = Some(Method::Head),
+            "--url" => url = Some(val(&mut i)?),
+            // Değer alan ama yok sayılan seçenekler
+            "-o" | "--output" | "-m" | "--max-time" | "--connect-timeout" | "-e" | "--referer"
+            | "-x" | "--proxy" | "-w" | "--write-out" | "--retry" => {
+                val(&mut i)?;
+            }
+            f if f.starts_with('-') => {} // -s, -k, -L, -v, -i, --compressed …
+            _ => {
+                if url.is_none() {
+                    url = Some(a.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let url = url.ok_or("Komutta URL bulunamadı")?;
+    spec.url = url;
+    let body = data.join("&");
+    if get_mode && !body.is_empty() {
+        let sep = if spec.url.contains('?') { '&' } else { '?' };
+        spec.url = format!("{}{sep}{body}", spec.url);
+    } else if !body.is_empty() {
+        let ct = spec
+            .headers
+            .iter()
+            .find(|h| h.key.eq_ignore_ascii_case("Content-Type"))
+            .map(|h| h.value.to_lowercase())
+            .unwrap_or_default();
+        let trimmed = body.trim_start();
+        if ct.contains("json")
+            || (ct.is_empty() && (trimmed.starts_with('{') || trimmed.starts_with('[')))
+        {
+            spec.body_kind = BodyKind::Json;
+            spec.body = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or(body);
+            spec.headers.retain(|h| {
+                !(h.key.eq_ignore_ascii_case("Content-Type")
+                    && h.value.to_lowercase().starts_with("application/json"))
+            });
+        } else if ct.is_empty() || ct.contains("x-www-form-urlencoded") {
+            spec.body_kind = BodyKind::Form;
+            for pair in body.split('&').filter(|p| !p.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let dec = |t: &str| {
+                    urlencoding::decode(&t.replace('+', " "))
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| t.to_owned())
+                };
+                spec.form.push(KeyValue::new(&dec(k), &dec(v)));
+            }
+            spec.headers
+                .retain(|h| !h.key.eq_ignore_ascii_case("Content-Type"));
+        } else {
+            spec.body_kind = BodyKind::Text;
+            spec.body = body;
+        }
+    }
+    spec.method = match method {
+        Some(m) => m,
+        None if spec.body_kind != BodyKind::None => Method::Post,
+        None => Method::Get,
+    };
+
+    // Authorization başlığını Kimlik sekmesine taşı.
+    if let Some(pos) = spec
+        .headers
+        .iter()
+        .position(|h| h.key.eq_ignore_ascii_case("Authorization"))
+    {
+        let v = spec.headers[pos].value.trim().to_owned();
+        if let Some(tok) = v
+            .strip_prefix("Bearer ")
+            .or_else(|| v.strip_prefix("bearer "))
+        {
+            spec.auth.kind = AuthKind::Bearer;
+            spec.auth.token = tok.trim().to_owned();
+            spec.headers.remove(pos);
+        } else if let Some(b64) = v.strip_prefix("Basic ")
+            && let Some((u, p)) = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())))
+        {
+            spec.auth.kind = AuthKind::Basic;
+            spec.auth.username = u;
+            spec.auth.password = p;
+            spec.headers.remove(pos);
+        }
+    }
+    split_query_into_params(&mut spec);
+    Ok(spec)
+}
+
+/// HTTP durum kodunun kısa Türkçe açıklaması.
+#[allow(clippy::match_overlapping_arm)]
+pub fn status_hint(code: u16) -> &'static str {
+    match code {
+        200 => "Başarılı.",
+        201 => "Oluşturuldu: kayıt başarıyla eklendi.",
+        202 => "Kabul edildi: işlem arka planda sürüyor.",
+        204 => "Başarılı, yanıt gövdesi yok.",
+        301 | 308 => "Kalıcı yönlendirme: adres değişmiş.",
+        302 | 303 | 307 => "Geçici yönlendirme.",
+        304 => "Değişmemiş (önbellekteki sürüm geçerli).",
+        400 => "Hatalı istek: gövde ya da parametreler sunucunun beklediği gibi değil.",
+        401 => {
+            "Kimlik doğrulanmadı: kullanıcı adı/parola ya da token eksik veya yanlış. Kimlik sekmesini kontrol edin."
+        }
+        403 => {
+            "Yasak: kimliğiniz tanındı ama bu işlem için yetkiniz yok (ya da API anahtarı yanlış)."
+        }
+        404 => "Bulunamadı: URL yolunu kontrol edin.",
+        405 => "Yöntem desteklenmiyor: GET/POST seçimini kontrol edin.",
+        408 => "Sunucu isteği beklerken zaman aşımına uğradı.",
+        409 => "Çakışma: kayıt zaten var ya da durum uygun değil.",
+        415 => {
+            "Desteklenmeyen içerik türü: Gövde türünü (JSON/Form) ya da Content-Type başlığını kontrol edin."
+        }
+        422 => "İşlenemedi: gövde biçimi doğru ama alanlar geçersiz.",
+        429 => "Çok fazla istek: hız sınırına takıldınız, biraz bekleyin.",
+        500 => "Sunucu hatası: sorun sunucu tarafında.",
+        502 => "Geçersiz ağ geçidi: arka plandaki sunucuya ulaşılamadı.",
+        503 => "Hizmet kullanılamıyor: sunucu bakımda ya da aşırı yüklü.",
+        504 => "Ağ geçidi zaman aşımı.",
+        200..=299 => "Başarılı.",
+        300..=399 => "Yönlendirme.",
+        400..=499 => "İstemci hatası: istekte bir sorun var.",
+        _ => "Sunucu hatası.",
+    }
+}
+
+/// Bağlantı hatası metnine göre ne yapılabileceğini öneren ipucu.
+pub fn error_hint(err: &str) -> Option<&'static str> {
+    let e = err.to_lowercase();
+    if e.contains("certificate") || e.contains("sertifika") || e.contains("unknownissuer") {
+        Some(
+            "Sunucunun TLS sertifikası doğrulanamadı. Test sunucusuysa Ayarlar'dan \"Geçersiz TLS sertifikalarını kabul et\" seçeneğini açın.",
+        )
+    } else if e.contains("dns")
+        || e.contains("failed to lookup")
+        || e.contains("no such host")
+        || e.contains("name or service not known")
+    {
+        Some("Alan adı çözümlenemedi. Adresi yazım hatasına karşı kontrol edin.")
+    } else if e.contains("refused") || e.contains("reddetti") || e.contains("actively refused") {
+        Some(
+            "Sunucu bağlantıyı reddetti: o adreste/portta çalışan bir sunucu yok. Sunucunun açık olduğundan ve port numarasının doğru olduğundan emin olun. Demo için üstteki \"Demo sunucu\" düğmesini kullanabilirsiniz.",
+        )
+    } else if e.contains("zaman aşımı") || e.contains("timed out") {
+        Some(
+            "Sunucu zamanında yanıt vermedi. Ayarlar'dan zaman aşımını artırabilir ya da adresi kontrol edebilirsiniz.",
+        )
+    } else if e.contains("{{") {
+        Some("URL'de tanımlanmamış bir {{değişken}} var. Soldaki Değişkenler sekmesinden ekleyin.")
+    } else if e.contains("geçersiz istek") || e.contains("builder") {
+        Some("URL geçersiz görünüyor. http:// ya da https:// ile başlayan tam bir adres yazın.")
+    } else {
+        None
+    }
+}
+
+/// Metinde tanımlı olmayan {{değişken}} adlarını döndürür.
+pub fn missing_vars(text: &str, vars: &[KeyValue]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else { break };
+        let name = after[..end].trim().to_owned();
+        if !vars.iter().any(|v| v.is_active() && v.key.trim() == name) && !out.contains(&name) {
+            out.push(name);
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,5 +1463,50 @@ mod tests {
         let out = decode_jwt(t).unwrap();
         assert!(out.contains("HS256") && out.contains("\"sub\""));
         assert!(decode_jwt("not-a-jwt").is_none());
+    }
+
+    #[test]
+    fn curl_is_parsed() {
+        let cmd = r#"curl -X POST 'https://api.ornek.com/v1/login?debug=1&x=a%20b' \
+  -H 'Accept: application/json' \
+  -H "Authorization: Bearer abc.def" \
+  --data-raw '{"username":"u","password":"p"}' --compressed -k"#;
+        let s = parse_curl(cmd).unwrap();
+        assert_eq!(s.method, Method::Post);
+        assert_eq!(s.url, "https://api.ornek.com/v1/login");
+        assert_eq!(
+            s.params,
+            vec![KeyValue::new("debug", "1"), KeyValue::new("x", "a b")]
+        );
+        assert_eq!(s.body_kind, BodyKind::Json);
+        assert!(s.body.contains("\"username\": \"u\""));
+        assert_eq!(s.auth.kind, AuthKind::Bearer);
+        assert_eq!(s.auth.token, "abc.def");
+        assert_eq!(s.headers, vec![KeyValue::new("Accept", "application/json")]);
+    }
+
+    #[test]
+    fn curl_form_and_basic() {
+        let s =
+            parse_curl("curl -u admin:secret -d grant_type=password -d 'scope=a b' http://x/token")
+                .unwrap();
+        assert_eq!(s.method, Method::Post);
+        assert_eq!(s.auth.kind, AuthKind::Basic);
+        assert_eq!(s.auth.password, "secret");
+        assert_eq!(s.body_kind, BodyKind::Form);
+        assert_eq!(s.form[1], KeyValue::new("scope", "a b"));
+        let g = parse_curl("curl http://x/y").unwrap();
+        assert_eq!(g.method, Method::Get);
+        assert!(parse_curl("wget http://x").is_err());
+        assert!(parse_curl("curl -X").is_err());
+    }
+
+    #[test]
+    fn missing_vars_found() {
+        let vars = vec![KeyValue::new("base", "x")];
+        assert_eq!(
+            missing_vars("{{base}}/{{id}}/{{ id }}", &vars),
+            vec!["id".to_owned()]
+        );
     }
 }
